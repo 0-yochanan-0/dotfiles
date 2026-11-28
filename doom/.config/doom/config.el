@@ -239,35 +239,138 @@
 (add-hook 'LaTeX-mode-hook #'apheleia-mode)
 
 ;; =============================================================================
-;; Lang: Julia (Eglot)
-;; Point eglot-jl at the active Julia environment (update path on upgrades).
+;; Lang: Julia (Version-independent env + Project awareness + JuliaFormatter)
 ;; =============================================================================
+
+(defun my/julia-latest-env ()
+  "Return the newest versioned Julia environment under ~/.julia/environments/."
+  (let* ((env-dir (expand-file-name "~/.julia/environments"))
+         (dirs (when (file-directory-p env-dir)
+                 (directory-files env-dir t "^v[0-9]+\\.[0-9]+\\(\\.[0-9]+\\)?$")))
+         (sorted (sort (copy-sequence dirs) #'string>)))
+    (or (car sorted)
+        (expand-file-name "~/.julia/environments/v1.12"))))
+
+(defun my/julia-ls-project (&optional dir)
+  "Resolve Julia project env for DIR (or `default-directory`), falling back to latest."
+  (let ((start-dir (or dir default-directory)))
+    (or (when-let* ((root (locate-dominating-file start-dir "Project.toml")))
+          (expand-file-name root))
+        (my/julia-latest-env))))
 
 (after! eglot-jl
-  (setq eglot-jl-language-server-project
-        (expand-file-name "~/.julia/environments/v1.12")))
+  (setq eglot-jl-language-server-project (my/julia-latest-env))
+  (add-hook 'julia-mode-hook
+            (lambda ()
+              (setq-local eglot-jl-language-server-project
+                          (my/julia-ls-project)))))
+
+(after! julia-mode
+  (setq julia-indent-offset 4))
+
+(after! apheleia
+  (setf (alist-get 'juliaformatter apheleia-formatters)
+        '("julia" "--startup-file=no" "-e"
+          "using JuliaFormatter; print(format_text(read(stdin, String)))"))
+  (setf (alist-get 'julia-mode apheleia-mode-alist) 'juliaformatter))
 
 ;; =============================================================================
-;; Lang: Modern Fortran (fortls via Eglot)
-;; Configure fortls language server flags for f90-mode and fortran-mode.
+;; Lang: Modern Fortran (Fortran 2023 + fortls + fprettify)
 ;; =============================================================================
+
+(after! f90
+  ;; Modern free-form Fortran indentation & clean spacing
+  (setq f90-do-indent 2
+        f90-if-indent 2
+        f90-type-indent 2
+        f90-program-indent 0
+        f90-continuation-indent 4
+        f90-indented-comment-re nil))
 
 (after! eglot
   (add-to-list 'eglot-server-programs
-               '((f90-mode fortran-mode) . ("fortls"
-                                            "--allow_modern_comments"
-                                            "--enable_fill_empty"
-                                            "--autocomplete_no_prefix"))))
+               '((f90-mode fortran-mode)
+                 . ("fortls"
+                    "--lowercase_intrinsics"
+                    "--enable_fill_empty"
+                    "--autocomplete_no_prefix"
+                    "--use_signature_help"))))
+
+;; Format Fortran buffers with fprettify via Apheleia if installed
+(after! apheleia
+  (setf (alist-get 'fprettify apheleia-formatters)
+        '("fprettify" "--indent" "2" "--whitespace" "2" "--case" "1" "1" "1" "1" "--silent" "-"))
+  (setf (alist-get 'f90-mode apheleia-mode-alist) 'fprettify))
+
+;; Quick compile/run helper for single-file Fortran 2023 experiments
+(defun my/fortran-compile-and-run ()
+  "Compile current Fortran file with gfortran (-std=f2023) and run it."
+  (interactive)
+  (let* ((src (buffer-file-name))
+         (out (file-name-sans-extension src)))
+    (compile (format "gfortran -std=f2023 -Wall -Wextra -fcheck=all -g %s -o %s && %s"
+                     (shell-quote-argument src)
+                     (shell-quote-argument out)
+                     (shell-quote-argument out)))))
+
+(map! :map f90-mode-map
+      :localleader
+      :desc "Compile & run (F2023)" "r" #'my/fortran-compile-and-run)
 
 ;; =============================================================================
-;; Lang: ESS / R
-;; Set RStudio indentation style, 2-space offset, and default lintr settings.
+;; Lang: R (ESS + Air/Styler + Eglot)
 ;; =============================================================================
 
 (after! ess-r-mode
   (setq ess-indent-offset 2
         ess-style 'RStudio
-        ess-r-lintr-linters '("default")))
+        ess-use-flymake t
+        ess-r-lintr-linters '("default")
+        ;; Keep R subprocess startup clean and predictable
+        ess-ask-for-ess-directory nil
+        ess-startup-directory nil))
+
+;; Format R code with `air` (if installed) via Apheleia
+(after! apheleia
+  (when (executable-find "air")
+    (setf (alist-get 'ess-r-mode apheleia-mode-alist) 'air)))
+
+;; =============================================================================
+;; Lang: Rust (rust-analyzer + clippy + rustfmt)
+;; =============================================================================
+
+(after! eglot
+  (setq-default eglot-workspace-configuration
+                (plist-put eglot-workspace-configuration
+                           :rust-analyzer
+                           '(:check (:command "clippy")
+                             :cargo (:allFeatures t)
+                             :procMacro (:enable t)))))
+
+(after! apheleia
+  (setf (alist-get 'rust-mode apheleia-mode-alist) 'rustfmt)
+  (setf (alist-get 'rust-ts-mode apheleia-mode-alist) 'rustfmt))
+
+;; =============================================================================
+;; Lang: Python (Ruff formatting + Eglot type checking)
+;; =============================================================================
+
+(after! python
+  (setq python-indent-offset 4))
+
+(after! apheleia
+  (when (executable-find "ruff")
+    (setf (alist-get 'python-mode apheleia-mode-alist) 'ruff)
+    (setf (alist-get 'python-ts-mode apheleia-mode-alist) 'ruff)))
+
+(after! eglot
+  (cond
+   ((executable-find "basedpyright-langserver")
+    (add-to-list 'eglot-server-programs
+                 '((python-mode python-ts-mode) . ("basedpyright-langserver" "--stdio"))))
+   ((executable-find "pyright-langserver")
+    (add-to-list 'eglot-server-programs
+                 '((python-mode python-ts-mode) . ("pyright-langserver" "--stdio"))))))
 
 ;; =============================================================================
 ;; Lang: Lua & Hyprland Configs
